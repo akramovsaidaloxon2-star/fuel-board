@@ -3798,7 +3798,7 @@ server.listen(PORT, () => {
   console.log(`  Toll reminder:       ${TG_ON ? `Telegram ✓ (chat ${TG_CHAT})` : "board only — set TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID for Telegram"}`);
   console.log(`  Stop arrivals:       ${TG_ON ? `Telegram ✓ (${ARRIVE_MI} mi)` : "board only"}`);
   console.log(`  Yo'l sharoiti:       ${TG_ON ? `NWS har ${Math.round(WX_POLL_MS / 60000)} daq ✓` : "OFF"}`);
-  console.log(`  Diesel treat:        stop harorati ≤${cold.TREAT_F}°F → treat, ≤${cold.WATCH_F}°F → ehtiyot (${cold.HOURS} soat) ✓`);
+  console.log(`  Diesel treat:        harorat ≤${cold.TREAT_F}°F (${cold.fToC(cold.TREAT_F)}°C) → treat${cold.WATCH_F > cold.TREAT_F ? `, ≤${cold.WATCH_F}°F → ehtiyot` : ""} (${cold.HOURS} soat) ✓`);
   console.log(`  Scale ogohlantirish: ${scalePoints.length ? `${scalePoints.length} ta scale · ${SCALE_MI} mi halqa ✓` : "OFF — Scale tabida joy qo'shing"}`);
   console.log(`  Narx ogohlantirishi: ${TG_ON ? (ownerChat() ? `shaxsiy chat ${ownerChat()}` : "shaxsiy chat ulanmagan — yuborilmaydi (Bollar tabidan ulang)") : "OFF"}`);
   console.log(`  Toll directions:     ${SHEET_ON ? `sheet har ${SHEET_POLL_MIN} daq · eslatma har ${REMIND_EVERY_MIN} daq ✓` : "OFF — set TOLL_SHEET_CSV"}\n`);

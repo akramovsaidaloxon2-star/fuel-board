@@ -12,10 +12,13 @@
 // answers in Fahrenheit directly. Kept apart from the server so the judgement
 // can be tested against fixed numbers instead of against today's weather.
 
+// The company rule: treat goes in when it gets to 0 °F (−18 °C) and below.
+// No separate heads-up band — WATCH_F equal to TREAT_F means only the one
+// red flag. Either can be moved from Render's Environment without a deploy.
 const TREAT_F = Number.isFinite(+process.env.COLD_TREAT_F) && process.env.COLD_TREAT_F !== ""
-  ? +process.env.COLD_TREAT_F : 20;   // at or below: treat, no question
+  ? +process.env.COLD_TREAT_F : 0;    // at or below: treat, no question
 const WATCH_F = Number.isFinite(+process.env.COLD_WATCH_F) && process.env.COLD_WATCH_F !== ""
-  ? +process.env.COLD_WATCH_F : 32;   // at or below: worth a word
+  ? +process.env.COLD_WATCH_F : TREAT_F;   // above TREAT_F and at or below this: worth a word
 const HOURS = 36;                     // tonight and tomorrow morning, whatever the time now
 const CACHE_MS = 60 * 60000;          // forecasts move hourly at best
 

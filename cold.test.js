@@ -8,13 +8,18 @@ function eq(got, want, name) {
 }
 
 // --- level: where the lines fall ---
+// Company rule: treat at 0 °F (−18 °C) and below, nothing above it.
+eq(c.TREAT_F, 0, "standart chegara 0°F");
 eq(c.level(35), null, "35°F — kerak emas");
-eq(c.level(32), "watch", "32°F — ehtiyot");
-eq(c.level(21), "watch", "21°F — ehtiyot");
-eq(c.level(20), "treat", "20°F — treat");
+eq(c.level(20), null, "20°F — kerak emas (qoida 0°F)");
+eq(c.level(1), null, "1°F — kerak emas");
+eq(c.level(0), "treat", "0°F — treat");
 eq(c.level(-5), "treat", "-5°F — treat");
+eq(c.level(-20), "treat", "-20°F — treat");
 eq(c.level(undefined), null, "harorat yo'q — hech narsa");
+// Thresholds can still be moved, and a heads-up band added, from the env.
 eq(c.level(25, { treatF: 25 }), "treat", "chegara sozlanadi");
+eq(c.level(28, { treatF: 20, watchF: 32 }), "watch", "ehtiyot oralig'i yoqilsa ishlaydi");
 
 // --- coldestAhead: only the hours still to come, inside the window ---
 const now = Date.parse("2026-12-08T12:00:00Z");
@@ -43,12 +48,12 @@ eq(c.keyOf(41.80, -87.70), c.keyOf(41.82, -87.68), "yaqin joylar bitta prognoz")
     calls++;
     if (fail) return { ok: false, json: async () => ({}) };
     eq(url.includes("temperature_unit=fahrenheit"), true, "Fahrenheit so'raladi");
-    return { ok: true, json: async () => ({ hourly: { time: ["2026-12-08T18:00", "2026-12-09T08:00"], temperature_2m: [25, 8] } }) };
+    return { ok: true, json: async () => ({ hourly: { time: ["2026-12-08T18:00", "2026-12-09T08:00"], temperature_2m: [25, -3] } }) };
   };
   let t = now;
   const at = c.makeForecaster(fakeFetch, { now: () => t });
   const a = await at(46.8, -100.8);
-  eq(a, { minF: 8, minC: -13, at: "2026-12-09T08:00:00.000Z", level: "treat" }, "prognoz → treat");
+  eq(a, { minF: -3, minC: -19, at: "2026-12-09T08:00:00.000Z", level: "treat" }, "prognoz → treat");
   await at(46.82, -100.79);
   eq(calls, 1, "yaqin stop keshdan oladi");
   t += 2 * 3600000; fail = true;
@@ -63,7 +68,7 @@ eq(c.keyOf(41.80, -87.70), c.keyOf(41.82, -87.68), "yaqin joylar bitta prognoz")
   const at2 = c.makeForecaster(slow, { now: () => now });
   const all = await Promise.all(Array.from({ length: 10 }, () => at2(44.0, -103.2)));
   eq(n2, 1, "bir vaqtda so'ralsa bitta chaqiruv");
-  eq(all.every((x) => x && x.minF === 30 && x.level === "watch"), true, "hammasi bir xil javob oladi");
+  eq(all.every((x) => x && x.minF === 30 && x.level === null), true, "hammasi bir xil javob oladi");
 
   // A whole fleet in one Open-Meteo call; what it refuses goes to weather.gov.
   const urls = [];
