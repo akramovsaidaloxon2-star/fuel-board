@@ -2325,6 +2325,14 @@ async function handleRequest(req, res) {
     res.end(JSON.stringify({ ok: true }));
     return;
   }
+  // Coldest hour ahead per unit, for the "eng sovuq" sort.
+  if (req.url === "/api/cold" || req.url.startsWith("/api/cold?")) {
+    let out = {};
+    try { out = await getColdBoard(); } catch { out = {}; }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(out));
+    return;
+  }
   // Miles-left to each assigned station (cached ~5 min so OSRM isn't hammered).
   if (req.url.startsWith("/api/fuel-stop/board")) {
     if (fsBoardCache.data && Date.now() - fsBoardCache.at < FSBOARD_MS) {
@@ -3179,6 +3187,42 @@ const weather = require("./weather.js");
 // Diesel treat: the coldest hour ahead at each assigned fuel stop.
 const cold = require("./cold.js");
 const coldAt = cold.makeForecaster(fetch, { base: process.env.COLD_BASE || undefined });
+
+// Every truck's coldest hour ahead, for sorting the board coldest-first. Where
+// the truck stands now and, if it has one, where it is sent to fuel — the
+// colder of the two, since either is where the tank can gel. Built at most
+// every ten minutes, and one build at a time however many pages ask.
+const COLD_BOARD_MS = 10 * 60000;
+let coldBoard = { data: null, at: 0, pending: null };
+async function buildColdBoard() {
+  let data;
+  try { data = await getFuelData(); } catch { return coldBoard.data || {}; }
+  const out = {};
+  const jobs = (data.fleet || []).map((t) => async () => {
+    const a = assignments[t.unit];
+    const stn = a && a.num ? (brandStations[a.brand] || {})[a.num] : null;
+    const here = t.lat != null && t.lon != null ? await coldAt(t.lat, t.lon) : null;
+    const stop = stn ? await coldAt(stn.lat, stn.lon) : null;
+    const pick = [here && { ...here, where: "truck" }, stop && { ...stop, where: "stop" }]
+      .filter(Boolean).sort((x, y) => x.minF - y.minF)[0];
+    if (pick) out[t.unit] = pick;
+  });
+  // A few at a time: the forecast service is free and should stay that way.
+  let next = 0;
+  await Promise.all(Array.from({ length: 6 }, async () => {
+    while (next < jobs.length) { const job = jobs[next++]; try { await job(); } catch { /* one truck, not the board */ } }
+  }));
+  return out;
+}
+async function getColdBoard() {
+  if (coldBoard.data && Date.now() - coldBoard.at < COLD_BOARD_MS) return coldBoard.data;
+  if (!coldBoard.pending) {
+    coldBoard.pending = buildColdBoard()
+      .then((d) => { coldBoard = { data: d, at: Date.now(), pending: null }; return d; })
+      .catch(() => { coldBoard.pending = null; return coldBoard.data || {}; });
+  }
+  return coldBoard.pending;
+}
 const NWS_BASE = process.env.NWS_BASE || "https://api.weather.gov";
 // The service asks callers to identify themselves, and refuses anonymous ones.
 const NWS_UA = process.env.NWS_UA || "movex-fuel-board (dispatch alerts)";

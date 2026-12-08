@@ -63,12 +63,19 @@ function makeForecaster(fetchFn, opts) {
   const o = { cacheMs: CACHE_MS, now: () => Date.now(), ...(opts || {}) };
   if (!o.base) o.base = "https://api.open-meteo.com/v1/forecast";
   const cache = new Map();   // key -> { at, data } ; data null = failed, retried after a short wait
+  const inflight = new Map();  // key -> promise: trucks at one truck stop ask once, not ten times
   return async function coldAt(lat, lon) {
     if (lat == null || lon == null || !Number.isFinite(+lat) || !Number.isFinite(+lon)) return null;
     const k = keyOf(+lat, +lon);
     const hit = cache.get(k);
     const now = o.now();
     if (hit && now - hit.at < (hit.data ? o.cacheMs : 10 * 60000)) return judge(hit.data, now);
+    if (inflight.has(k)) return inflight.get(k);
+    const p = lookup(k, lat, lon, hit, now);
+    inflight.set(k, p);
+    try { return await p; } finally { inflight.delete(k); }
+  };
+  async function lookup(k, lat, lon, hit, now) {
     let data = null;
     try {
       const url = `${o.base}?latitude=${(+lat).toFixed(3)}&longitude=${(+lon).toFixed(3)}` +
@@ -82,7 +89,7 @@ function makeForecaster(fetchFn, opts) {
     // A failed lookup keeps the last good forecast rather than wiping it.
     if (data || !hit) cache.set(k, { at: now, data: data || null });
     return judge(data || (hit && hit.data), now);
-  };
+  }
 }
 
 function judge(data, now) {

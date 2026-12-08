@@ -56,6 +56,15 @@ eq(c.keyOf(41.80, -87.70), c.keyOf(41.82, -87.68), "yaqin joylar bitta prognoz")
   eq(b && b.level, "treat", "xizmat ishlamasa oxirgi prognoz qoladi");
   eq(await at(null, null), null, "koordinata yo'q — null");
 
+  // Ten trucks at one truck stop at the same moment: one call, not ten.
+  let n2 = 0;
+  const slow = async () => { n2++; await new Promise((r) => setTimeout(r, 20));
+    return { ok: true, json: async () => ({ hourly: { time: ["2026-12-08T18:00"], temperature_2m: [30] } }) }; };
+  const at2 = c.makeForecaster(slow, { now: () => now });
+  const all = await Promise.all(Array.from({ length: 10 }, () => at2(44.0, -103.2)));
+  eq(n2, 1, "bir vaqtda so'ralsa bitta chaqiruv");
+  eq(all.every((x) => x && x.minF === 30 && x.level === "watch"), true, "hammasi bir xil javob oladi");
+
   if (fails) { console.error(`\n${fails} ta test o'tmadi`); process.exit(1); }
   console.log("\ncold.js: hammasi o'tdi");
 })();

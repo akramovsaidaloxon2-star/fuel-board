@@ -11,6 +11,7 @@ const BRANDS = { pilot: "Pilot", loves: "Love's", ta: "TA/Petro" };
 let tpBoard = {};              // unit -> { label, miles, etaMin, ... } for toll reminder points
 let tpRemindMi = 20;           // remind this many miles out (the server owns the number)
 let tollReminded = {};         // unit -> already reminded on this approach
+let coldMap = {};              // unit -> { minF, minC, level, where } coldest hour ahead (truck or its stop)
 
 const normNum = (s) => {
   s = String(s == null ? "" : s).trim().replace(/^#/, "");
@@ -98,6 +99,15 @@ function render() {
       if (x == null) return 1;
       if (y == null) return -1;
       return x - y;
+    });
+  } else if (order === "cold") {
+    // Coldest first: those are the tanks that can gel. No forecast sinks.
+    rows.sort((a, b) => {
+      const x = coldMap[a.unit], y = coldMap[b.unit];
+      if (!x && !y) return a.unit.localeCompare(b.unit);
+      if (!x) return 1;
+      if (!y) return -1;
+      return x.minF - y.minF;
     });
   }
 
@@ -224,6 +234,7 @@ function render() {
         <td>
           <div class="location">${r.location}</div>
           <div class="location-meta">${r.state}</div>
+          ${coldLine(r.unit, order === "cold")}
         </td>
         <td>${fuelCell}</td>
         <td>${barCell}</td>
@@ -423,7 +434,30 @@ async function clearTollPoint(unit, id) {
   } catch (e) { alert("Xato: " + e.message); }
 }
 
+// The coldest hour ahead under the location: always when it is cold enough to
+// matter, and for every truck while the board is sorted by it.
+function coldLine(unit, all) {
+  const c = coldMap[unit];
+  if (!c || (!all && !c.level)) return "";
+  const cls = c.level === "treat" ? "cold-treat" : c.level === "watch" ? "cold-watch" : "cold-ok";
+  const icon = c.level === "treat" ? "❄️" : "🌡";
+  const where = c.where === "stop" ? "fuel stopda" : "turgan joyida";
+  const tip = `36 soat ichida eng past harorat (${where})` +
+    (c.level === "treat" ? " — diesel treat yoqilg'idan OLDIN qo'shilsin" : c.level === "watch" ? " — treat ehtiyot uchun" : "");
+  return `<div class="cold-line ${cls}" title="${esc(tip)}">${icon} ${esc(c.minF)}°F (${esc(c.minC)}°C)${c.where === "stop" ? " · stop" : ""}</div>`;
+}
+
+async function loadCold() {
+  try {
+    const r = await fetch("/api/cold");
+    if (!r.ok) return;
+    coldMap = (await r.json()) || {};
+    render();
+  } catch {}
+}
+
 async function loadFsBoard() {
+  loadCold();   // apart: the first build can take a while and must not hold up the stops
   try {
     const [stops, points] = await Promise.all([
       fetch("/api/fuel-stop/board").then((r) => (r.ok ? r.json() : null)).catch(() => null),
