@@ -2345,13 +2345,17 @@ async function handleRequest(req, res) {
       const stn = (brandStations[a.brand] || {})[a.num];
       if (!stn) continue;
       const base = { brand: a.brand, brandLabel: BRAND_LABELS[a.brand] || a.brand, station: a.num, name: stn.brand, city: stn.city, st: stn.st };
+      // Cold at the stop: the forecast is about the station, not the truck,
+      // so it is known even while the truck's GPS is out.
+      let coldNow = null;
+      try { coldNow = await coldAt(stn.lat, stn.lon); } catch { coldNow = null; }
       const truck = data.fleet.find((x) => x.unit === unit);
       if (!truck || truck.lat == null || truck.lon == null) {
-        out[unit] = { ...base, miles: null, error: "no-location" };
+        out[unit] = { ...base, miles: null, error: "no-location", cold: coldNow };
         continue;
       }
       const dist = await roadDistance(truck.lat, truck.lon, stn.lat, stn.lon);
-      out[unit] = { ...base, addr: stn.addr, lat: stn.lat, lon: stn.lon, miles: Math.round(dist.miles * 10) / 10, etaMin: dist.etaMin, source: dist.source };
+      out[unit] = { ...base, addr: stn.addr, lat: stn.lat, lon: stn.lon, miles: Math.round(dist.miles * 10) / 10, etaMin: dist.etaMin, source: dist.source, cold: coldNow };
     }
     fsBoardCache = { data: out, at: Date.now() };
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -3172,6 +3176,9 @@ async function runScaleWatch() {
 // five units are in it" is one message somebody can act on; five separate
 // messages about five trucks is noise that hides the same fact.
 const weather = require("./weather.js");
+// Diesel treat: the coldest hour ahead at each assigned fuel stop.
+const cold = require("./cold.js");
+const coldAt = cold.makeForecaster(fetch, { base: process.env.COLD_BASE || undefined });
 const NWS_BASE = process.env.NWS_BASE || "https://api.weather.gov";
 // The service asks callers to identify themselves, and refuses anonymous ones.
 const NWS_UA = process.env.NWS_UA || "movex-fuel-board (dispatch alerts)";
@@ -3693,8 +3700,11 @@ async function runArrivalWatch() {
 
     if (miles <= ARRIVE_MI && !a.arrivedAt) {
       const fuel = truck.fuel != null ? `\nYoqilg'i: <b>${truck.fuel}%</b>` : "";
+      // Treat has to go in before the fuel, so this is the last moment to say it.
+      let treat = "";
+      try { treat = cold.tgLine(await coldAt(stn.lat, stn.lon)); } catch { treat = ""; }
       const text = `⛽ <b>Truck stopga yetib keldi</b>\n<b>Unit ${tgEsc(unit)}${driver}</b>\n` +
-        `${stop}${fuel}${fillAdvice(unit, truck, a.ca)}`;
+        `${stop}${fuel}${treat}${fillAdvice(unit, truck, a.ca)}`;
       // Marked only once Telegram has it, same rule as the toll reminder: a
       // failed send retries on the next tick instead of being lost.
       const delivered = TG_ON ? await tgSend(text) : true;
@@ -3730,6 +3740,7 @@ server.listen(PORT, () => {
   console.log(`  Toll reminder:       ${TG_ON ? `Telegram ✓ (chat ${TG_CHAT})` : "board only — set TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID for Telegram"}`);
   console.log(`  Stop arrivals:       ${TG_ON ? `Telegram ✓ (${ARRIVE_MI} mi)` : "board only"}`);
   console.log(`  Yo'l sharoiti:       ${TG_ON ? `NWS har ${Math.round(WX_POLL_MS / 60000)} daq ✓` : "OFF"}`);
+  console.log(`  Diesel treat:        stop harorati ≤${cold.TREAT_F}°F → treat, ≤${cold.WATCH_F}°F → ehtiyot (${cold.HOURS} soat) ✓`);
   console.log(`  Scale ogohlantirish: ${scalePoints.length ? `${scalePoints.length} ta scale · ${SCALE_MI} mi halqa ✓` : "OFF — Scale tabida joy qo'shing"}`);
   console.log(`  Narx ogohlantirishi: ${TG_ON ? (ownerChat() ? `shaxsiy chat ${ownerChat()}` : "shaxsiy chat ulanmagan — yuborilmaydi (Bollar tabidan ulang)") : "OFF"}`);
   console.log(`  Toll directions:     ${SHEET_ON ? `sheet har ${SHEET_POLL_MIN} daq · eslatma har ${REMIND_EVERY_MIN} daq ✓` : "OFF — set TOLL_SHEET_CSV"}\n`);

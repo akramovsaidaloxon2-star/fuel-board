@@ -608,6 +608,8 @@ footer {
   background: var(--surface-2); border: 1px solid var(--border); color: var(--text-dim); }
 .fs-zip-pill.done { color: var(--full); }
 .fs-zip-pill.ca { color: var(--low); font-weight: 600; }
+.fs-zip-pill.cold-treat { color: var(--critical); border-color: var(--critical); font-weight: 700; }
+.fs-zip-pill.cold-watch { color: var(--low); }
 
 /* Bollar tab: connecting the owner's own Telegram */
 .owner-steps { margin: 4px 0 10px 18px; padding: 0; font-size: 13px; color: var(--text-dim); line-height: 1.6; }

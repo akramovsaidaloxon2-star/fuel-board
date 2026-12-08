@@ -186,9 +186,17 @@ function render() {
       const caHtml = a.ca && a.ca.exit && !a.fueledAt
         ? `<span class="fs-zip-pill ca" title="CA qimmat — faqat shuncha oling, to'ldirish: #${esc(a.ca.exit.num)} ${esc(a.ca.exit.city || "")}, ${esc(a.ca.exit.st || "")} $${esc(a.ca.exit.ppg)} (~${esc(a.ca.exit.miles)} mi)">🌴 ${a.ca.recGal > 0 ? "~" + esc(a.ca.recGal) + " gal" : "olmasin"}</span>`
         : "";
+      // Diesel treat: the coldest hour ahead at the stop. Red means pour it in
+      // before fuelling; yellow is a heads-up. Gone once the truck has fuelled.
+      const c = info && info.cold;
+      const coldHtml = c && c.level && !a.fueledAt
+        ? (c.level === "treat"
+          ? `<span class="fs-zip-pill cold-treat" title="Stopda ${36} soat ichida eng past ${esc(c.minF)}°F (${esc(c.minC)}°C). Diesel treat yoqilg'idan OLDIN bakka quyilsin.">❄️ Treat · ${esc(c.minF)}°F</span>`
+          : `<span class="fs-zip-pill cold-watch" title="Stopda eng past ${esc(c.minF)}°F (${esc(c.minC)}°C) — treat ehtiyot uchun">🌡 ${esc(c.minF)}°F</span>`)
+        : "";
       fsCell = `<div class="fs-assigned ${near ? "near" : ""}">
           <span class="fs-pill brand-${a.brand}" title="${tip}">${label} #${esc(a.num)}</span>
-          <span class="fs-mi">${miles}</span>${priceHtml}${zipHtml}${caHtml}${addTp}
+          <span class="fs-mi">${miles}</span>${priceHtml}${zipHtml}${caHtml}${coldHtml}${addTp}
           <button class="fs-clear" data-unit="${esc(r.unit)}" title="Tugatildi / tozalash">✕</button>
         </div>`;
     } else {
