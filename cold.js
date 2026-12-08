@@ -187,4 +187,50 @@ function judge(data, now) {
   return { ...c, level: level(c.minF) };
 }
 
-module.exports = { coldestAhead, level, tgLine, keyOf, makeForecaster, fToC, TREAT_F, WATCH_F, HOURS };
+// --- The standing alert ---
+// The arrival message only reaches trucks that have a stop and are pulling
+// into it. This one covers the whole fleet: every truck whose coldest hour
+// ahead — where it stands or where it is sent to fuel — is at the treat line,
+// named once and then left alone for REPEAT_H, so a cold week does not turn
+// the group into a wall of the same names every five minutes.
+const REPEAT_H = Number.isFinite(+process.env.COLD_REPEAT_H) && +process.env.COLD_REPEAT_H > 0
+  ? +process.env.COLD_REPEAT_H : 12;
+
+// coldMap: unit -> { minF, minC, level, where }
+// seen:    unit -> { at } — when that unit was last named
+// Returns the units to name now and the seen map to keep.
+function dueAlerts(coldMap, seen, nowMs, repeatH) {
+  const keep = {};
+  const due = [];
+  const gap = (repeatH || REPEAT_H) * 3600000;
+  for (const [unit, s] of Object.entries(seen || {})) {
+    const t = Date.parse(s && s.at);
+    if (Number.isFinite(t) && nowMs - t < gap) keep[unit] = s;     // older ones simply drop out
+  }
+  for (const [unit, c] of Object.entries(coldMap || {})) {
+    if (!c || c.level !== "treat") continue;
+    if (keep[unit]) continue;
+    due.push({ unit, ...c });
+  }
+  due.sort((a, b) => a.minF - b.minF || String(a.unit).localeCompare(String(b.unit)));
+  return { due, seen: keep };
+}
+
+const htmlEsc = (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+// items: [{ unit, driver, location, minF, minC, where }] coldest first.
+function alertText(items, max) {
+  const cap = max || 30;
+  const lines = items.slice(0, cap).map((u) => {
+    const driver = u.driver && u.driver !== "Unassigned" ? ` (${htmlEsc(u.driver)})` : "";
+    const loc = u.location ? ` — ${htmlEsc(String(u.location).slice(0, 60))}` : "";
+    const stop = u.where === "stop" ? " · fuel stopda" : "";
+    return `• <b>Unit ${htmlEsc(u.unit)}</b>${driver}${loc} · <b>${u.minF}°F</b> (${u.minC}°C)${stop}`;
+  });
+  const more = items.length > cap ? `\n…va yana ${items.length - cap} ta unit` : "";
+  return `❄️ <b>DIESEL TREAT kerak</b>\n${HOURS} soat ichida ${TREAT_F}°F (${fToC(TREAT_F)}°C) va undan sovuq:\n` +
+    `${lines.join("\n")}${more}\n\n` +
+    `Driverlarga ayting: treat <b>yoqilg'idan OLDIN</b> bakka quyilsin.`;
+}
+
+module.exports = { coldestAhead, level, tgLine, keyOf, makeForecaster, fToC, dueAlerts, alertText, TREAT_F, WATCH_F, HOURS, REPEAT_H };

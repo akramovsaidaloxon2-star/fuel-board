@@ -3022,6 +3022,10 @@ async function initDurable() {
     }
     const ss = await ghLoad("scale_seen.json");
     if (ss && typeof ss === "object" && !Array.isArray(ss)) scaleSeen = ss;
+    // Who was already told about the cold survives a redeploy, or every
+    // deploy would name the whole cold fleet again.
+    const cs = await ghLoad("cold_seen.json");
+    if (cs && typeof cs === "object" && !Array.isArray(cs)) coldSeen = cs;
     // --- One-off recovery ---
     // Three weeks of sightings and tank readings were overwritten by a read
     // that came back empty for any file over a megabyte. The lost copies are
@@ -3196,7 +3200,10 @@ const coldAt = cold.makeForecaster(fetch, {
 // the truck stands now and, if it has one, where it is sent to fuel — the
 // colder of the two, since either is where the tank can gel. Built at most
 // every ten minutes, and one build at a time however many pages ask.
-const COLD_BOARD_MS = 10 * 60000;
+// Five minutes, to match the alert below. The forecasts themselves are kept an
+// hour per place, so a rebuild mostly reads the cache and only a truck that
+// has driven into new ground costs a call.
+const COLD_BOARD_MS = 5 * 60000;
 let coldBoard = { data: null, at: 0, pending: null };
 async function buildColdBoard() {
   let data;
@@ -3343,6 +3350,41 @@ async function runWeatherWatch() {
     fs.writeFile(WX_STORE, JSON.stringify(wxSeen), () => {});
     ghSave("weather_seen.json", wxSeen);
   }
+}
+
+// --- Diesel treat: tell the group which trucks are heading into the cold ---
+// Every five minutes, the whole fleet: a truck at the treat line where it
+// stands or at its fuel stop is named once, and not again for COLD_REPEAT_H.
+// Marked only once Telegram has it, so a failed send retries on the next tick.
+const COLD_ALERT_MS = Math.max(+process.env.COLD_ALERT_MS || 5 * 60000, 60000);
+const COLD_SEEN_STORE = path.join(__dirname, "cold_seen.json");
+let coldSeen = {};        // unit -> { at, minF }
+try { coldSeen = JSON.parse(fs.readFileSync(COLD_SEEN_STORE, "utf8")); } catch { coldSeen = {}; }
+function saveColdSeen() {
+  fs.writeFile(COLD_SEEN_STORE, JSON.stringify(coldSeen), () => {});
+  ghSave("cold_seen.json", coldSeen);
+}
+
+async function runColdWatch() {
+  if (!TG_ON) return;
+  const map = await getColdBoard();
+  const { due, seen } = cold.dueAlerts(map, coldSeen, Date.now());
+  const pruned = Object.keys(seen).length !== Object.keys(coldSeen).length;
+  coldSeen = seen;
+  if (!due.length) { if (pruned) saveColdSeen(); return; }
+
+  let data;
+  try { data = await getFuelData(); } catch { data = { fleet: [] }; }
+  const byUnit = new Map((data.fleet || []).map((t) => [t.unit, t]));
+  const items = due.map((d) => {
+    const t = byUnit.get(d.unit) || {};
+    return { ...d, driver: t.driver, location: [t.location, t.state].filter(Boolean).join(", ") };
+  });
+  const delivered = await tgSend(cold.alertText(items));
+  if (!delivered) { if (pruned) saveColdSeen(); return; }
+  const at = new Date().toISOString();
+  for (const d of due) coldSeen[d.unit] = { at, minF: d.minF };
+  saveColdSeen();
 }
 
 // --- Stations the trucks actually drove past ---
@@ -3799,6 +3841,7 @@ server.listen(PORT, () => {
   console.log(`  Stop arrivals:       ${TG_ON ? `Telegram ✓ (${ARRIVE_MI} mi)` : "board only"}`);
   console.log(`  Yo'l sharoiti:       ${TG_ON ? `NWS har ${Math.round(WX_POLL_MS / 60000)} daq ✓` : "OFF"}`);
   console.log(`  Diesel treat:        harorat ≤${cold.TREAT_F}°F (${cold.fToC(cold.TREAT_F)}°C) → treat${cold.WATCH_F > cold.TREAT_F ? `, ≤${cold.WATCH_F}°F → ehtiyot` : ""} (${cold.HOURS} soat) ✓`);
+  console.log(`  Treat ogohlantirish: ${TG_ON ? `Telegram har ${Math.round(COLD_ALERT_MS / 60000)} daq · bir unit ${cold.REPEAT_H} soatda bir marta ✓` : "OFF — Telegram ulanmagan"}`);
   console.log(`  Scale ogohlantirish: ${scalePoints.length ? `${scalePoints.length} ta scale · ${SCALE_MI} mi halqa ✓` : "OFF — Scale tabida joy qo'shing"}`);
   console.log(`  Narx ogohlantirishi: ${TG_ON ? (ownerChat() ? `shaxsiy chat ${ownerChat()}` : "shaxsiy chat ulanmagan — yuborilmaydi (Bollar tabidan ulang)") : "OFF"}`);
   console.log(`  Toll directions:     ${SHEET_ON ? `sheet har ${SHEET_POLL_MIN} daq · eslatma har ${REMIND_EVERY_MIN} daq ✓` : "OFF — set TOLL_SHEET_CSV"}\n`);
@@ -3809,6 +3852,9 @@ server.listen(PORT, () => {
       // already confirmed in the durable repo.
       if (SHEET_ON) { syncSheet().catch(() => {}); setInterval(() => syncSheet().catch(() => {}), SHEET_POLL_MIN * 60000); }
       setInterval(() => runDirectionReminders().catch((e) => console.error("dirRemind", e.message)), 60000);
+      // After initDurable, so the list of units already told is back first.
+      setTimeout(() => runColdWatch().catch((e) => console.error("coldWatch", e.message)), 30000);
+      setInterval(() => runColdWatch().catch((e) => console.error("coldWatch", e.message)), COLD_ALERT_MS);
     });
   // After initDurable, so the diag write lands once the repo shas are known.
   setTimeout(() => tgBootCheck().catch((e) => console.error("tgBootCheck", e.message)), 8000);

@@ -41,6 +41,38 @@ eq(c.tgLine({ minF: 28, minC: -2, level: "watch" }).includes("ehtiyot"), true, "
 // --- keyOf: nearby stops share one forecast ---
 eq(c.keyOf(41.80, -87.70), c.keyOf(41.82, -87.68), "yaqin joylar bitta prognoz");
 
+// --- dueAlerts: who to name now ---
+{
+  const T = Date.parse("2026-12-08T12:00:00Z");
+  const map = {
+    "101": { minF: -8, minC: -22, level: "treat", where: "truck" },
+    "102": { minF: -2, minC: -19, level: "treat", where: "stop" },
+    "103": { minF: 15, minC: -9, level: null, where: "truck" },
+    "104": { minF: -12, minC: -24, level: "treat", where: "truck" },
+  };
+  const seen = {
+    "104": { at: "2026-12-08T06:00:00Z" },   // told 6h ago — still quiet
+    "999": { at: "2026-12-07T20:00:00Z" },   // 16h ago — drops out
+  };
+  const r = c.dueAlerts(map, seen, T, 12);
+  eq(r.due.map((d) => d.unit), ["101", "102"], "faqat treat va hali aytilmaganlar, eng sovug'i birinchi");
+  eq(Object.keys(r.seen), ["104"], "12 soatdan eskisi o'chadi");
+  const r2 = c.dueAlerts(map, { "104": { at: "2026-12-07T23:00:00Z" } }, T, 12);
+  eq(r2.due.map((d) => d.unit), ["104", "101", "102"], "12 soat o'tgach yana aytiladi");
+  eq(c.dueAlerts({}, {}, T).due, [], "sovuq yo'q — xabar yo'q");
+
+  const text = c.alertText([
+    { unit: "104", driver: "John <Doe>", location: "Fargo, ND", minF: -12, minC: -24, where: "truck" },
+    { unit: "102", driver: "Unassigned", location: "", minF: -2, minC: -19, where: "stop" },
+  ]);
+  eq(text.includes("DIESEL TREAT kerak"), true, "sarlavha");
+  eq(text.includes("Unit 104</b> (John &lt;Doe&gt;) — Fargo, ND · <b>-12°F</b> (-24°C)"), true, "qator va HTML himoyasi");
+  eq(text.includes("Unit 102</b> · <b>-2°F</b> (-19°C) · fuel stopda"), true, "driver yo'q, stop harorati");
+  eq(text.includes("OLDIN"), true, "yoqilg'idan oldin");
+  const many = Array.from({ length: 35 }, (_, i) => ({ unit: String(i), minF: -1, minC: -18 }));
+  eq(c.alertText(many).includes("yana 5 ta unit"), true, "30 tadan ortig'i qisqartiriladi");
+}
+
 // --- makeForecaster: one call per place, cached, survives a failure ---
 (async () => {
   let calls = 0, fail = false;
