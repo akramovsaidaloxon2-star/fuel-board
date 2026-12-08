@@ -28,7 +28,10 @@ function coldestAhead(times, temps, nowMs, hours) {
   const end = nowMs + (hours || HOURS) * 3600000;
   let min = null, at = null;
   for (let i = 0; i < (times || []).length; i++) {
-    const t = Date.parse(times[i].endsWith("Z") ? times[i] : times[i] + "Z");
+    // Open-Meteo answers in bare GMT ("2026-12-08T18:00"); weather.gov carries
+    // its own offset ("…T10:00:00-06:00"). Only the bare one needs the Z.
+    const s = String(times[i]);
+    const t = Date.parse(/(Z|[+-]\d\d:?\d\d)$/i.test(s) ? s : s + "Z");
     const f = temps && temps[i];
     if (!Number.isFinite(t) || typeof f !== "number") continue;
     if (t < nowMs - 3600000 || t > end) continue;      // the current hour still counts
@@ -59,37 +62,119 @@ function tgLine(c) {
 // than the forecast grid itself is worth.
 const keyOf = (lat, lon) => `${(Math.round(lat * 4) / 4).toFixed(2)},${(Math.round(lon * 4) / 4).toFixed(2)}`;
 
+// Two sources. Open-Meteo first: it answers a whole fleet in one call. The
+// server shares its outgoing address with everyone else on the host, though,
+// and a free service may turn that address away for a while — so any place
+// Open-Meteo did not answer for is asked of the National Weather Service,
+// which covers every road these trucks drive.
+const BATCH = 50;          // places per Open-Meteo call
+const RETRY_MS = 10 * 60000;
+
 function makeForecaster(fetchFn, opts) {
-  const o = { cacheMs: CACHE_MS, now: () => Date.now(), ...(opts || {}) };
+  const o = { cacheMs: CACHE_MS, now: () => Date.now(), log: (m) => console.error(m), ...(opts || {}) };
   if (!o.base) o.base = "https://api.open-meteo.com/v1/forecast";
-  const cache = new Map();   // key -> { at, data } ; data null = failed, retried after a short wait
+  if (!o.nwsBase) o.nwsBase = "https://api.weather.gov";
+  if (!o.nwsUA) o.nwsUA = "movex-fuel-board (diesel treat)";
+  const cache = new Map();     // key -> { at, data } ; data null = failed, retried after RETRY_MS
   const inflight = new Map();  // key -> promise: trucks at one truck stop ask once, not ten times
-  return async function coldAt(lat, lon) {
+  const nwsHourly = new Map(); // key -> forecastHourly URL; a place's grid never moves
+  let lastLog = 0;
+  const say = (m) => { const t = o.now(); if (t - lastLog > 60000) { lastLog = t; try { o.log(m); } catch {} } };
+
+  const cellOf = (k) => k.split(",").map(Number);              // the cell centre, asked for every truck in it
+  const fresh = (hit, now) => hit && now - hit.at < (hit.data ? o.cacheMs : RETRY_MS);
+  const store = (k, data, now) => {
+    const hit = cache.get(k);
+    // A failed lookup keeps the last good forecast rather than wiping it.
+    if (data || !hit || !hit.data) cache.set(k, { at: now, data: data || null });
+    else cache.set(k, { at: now - o.cacheMs + RETRY_MS, data: hit.data });   // stale but kept; retry soon
+  };
+
+  async function openMeteo(keys) {
+    const pts = keys.map(cellOf);
+    const url = `${o.base}?latitude=${pts.map((p) => p[0]).join(",")}&longitude=${pts.map((p) => p[1]).join(",")}` +
+      `&hourly=temperature_2m&temperature_unit=fahrenheit&timezone=GMT&forecast_days=3`;
+    const out = {};
+    try {
+      const r = await fetchFn(url, { signal: AbortSignal.timeout(20000) });
+      if (!r.ok) { say(`cold: Open-Meteo ${r.status} (${keys.length} joy) — weather.gov ishlatiladi`); return out; }
+      let j = await r.json();
+      if (!Array.isArray(j)) j = [j];                            // one place comes back bare
+      j.forEach((x, i) => {
+        if (x && x.hourly && Array.isArray(x.hourly.time) && keys[i]) out[keys[i]] = { time: x.hourly.time, temp: x.hourly.temperature_2m };
+      });
+    } catch (e) { say(`cold: Open-Meteo xato: ${e.message} — weather.gov ishlatiladi`); }
+    return out;
+  }
+
+  async function nws(k) {
+    const h = { headers: { "User-Agent": o.nwsUA, Accept: "application/geo+json" }, signal: AbortSignal.timeout(15000) };
+    try {
+      let url = nwsHourly.get(k);
+      if (!url) {
+        const [lat, lon] = cellOf(k);
+        const r = await fetchFn(`${o.nwsBase}/points/${lat.toFixed(4)},${lon.toFixed(4)}`, h);
+        if (!r.ok) { say(`cold: weather.gov points ${r.status} (${k})`); return null; }
+        const j = await r.json();
+        url = j && j.properties && j.properties.forecastHourly;
+        if (!url) return null;
+        nwsHourly.set(k, url);
+      }
+      const r = await fetchFn(url, h);
+      if (!r.ok) { say(`cold: weather.gov hourly ${r.status} (${k})`); return null; }
+      const j = await r.json();
+      const periods = (j && j.properties && j.properties.periods) || [];
+      const time = [], temp = [];
+      for (const p of periods) {
+        if (!p || typeof p.temperature !== "number") continue;
+        time.push(p.startTime);
+        temp.push(p.temperatureUnit === "C" ? (p.temperature * 9) / 5 + 32 : p.temperature);
+      }
+      return time.length ? { time, temp } : null;
+    } catch (e) { say(`cold: weather.gov xato: ${e.message}`); return null; }
+  }
+
+  // Many places at once: every cell not already fresh goes to Open-Meteo in
+  // batches, and whatever it left unanswered to weather.gov, a few at a time.
+  async function prefetch(points) {
+    const now = o.now();
+    const keys = [...new Set((points || [])
+      .filter((p) => p && p[0] != null && p[1] != null && Number.isFinite(+p[0]) && Number.isFinite(+p[1]))
+      .map((p) => keyOf(+p[0], +p[1])))]
+      .filter((k) => !fresh(cache.get(k), now) && !inflight.has(k));
+    if (!keys.length) return;
+    const job = (async () => {
+      const got = {};
+      for (let i = 0; i < keys.length; i += BATCH) Object.assign(got, await openMeteo(keys.slice(i, i + BATCH)));
+      const missing = keys.filter((k) => !got[k]);
+      let next = 0;
+      await Promise.all(Array.from({ length: 4 }, async () => {
+        while (next < missing.length) { const k = missing[next++]; got[k] = await nws(k); }
+      }));
+      for (const k of keys) store(k, got[k] || null, now);
+    })();
+    for (const k of keys) inflight.set(k, job.then(() => judge((cache.get(k) || {}).data, o.now())));
+    try { await job; } finally { for (const k of keys) inflight.delete(k); }
+  }
+
+  async function coldAt(lat, lon) {
     if (lat == null || lon == null || !Number.isFinite(+lat) || !Number.isFinite(+lon)) return null;
     const k = keyOf(+lat, +lon);
     const hit = cache.get(k);
     const now = o.now();
-    if (hit && now - hit.at < (hit.data ? o.cacheMs : 10 * 60000)) return judge(hit.data, now);
+    if (fresh(hit, now)) return judge(hit.data, now);
     if (inflight.has(k)) return inflight.get(k);
-    const p = lookup(k, lat, lon, hit, now);
+    const p = (async () => {
+      let data = (await openMeteo([k]))[k] || null;
+      if (!data) data = await nws(k);
+      store(k, data, now);
+      return judge(data || (hit && hit.data), o.now());
+    })();
     inflight.set(k, p);
     try { return await p; } finally { inflight.delete(k); }
-  };
-  async function lookup(k, lat, lon, hit, now) {
-    let data = null;
-    try {
-      const url = `${o.base}?latitude=${(+lat).toFixed(3)}&longitude=${(+lon).toFixed(3)}` +
-        `&hourly=temperature_2m&temperature_unit=fahrenheit&timezone=GMT&forecast_days=3`;
-      const r = await fetchFn(url, { signal: AbortSignal.timeout(10000) });
-      if (r.ok) {
-        const j = await r.json();
-        if (j && j.hourly && Array.isArray(j.hourly.time)) data = { time: j.hourly.time, temp: j.hourly.temperature_2m };
-      }
-    } catch { data = null; }
-    // A failed lookup keeps the last good forecast rather than wiping it.
-    if (data || !hit) cache.set(k, { at: now, data: data || null });
-    return judge(data || (hit && hit.data), now);
   }
+  coldAt.prefetch = prefetch;
+  return coldAt;
 }
 
 function judge(data, now) {

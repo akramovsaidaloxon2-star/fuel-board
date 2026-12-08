@@ -3186,7 +3186,11 @@ async function runScaleWatch() {
 const weather = require("./weather.js");
 // Diesel treat: the coldest hour ahead at each assigned fuel stop.
 const cold = require("./cold.js");
-const coldAt = cold.makeForecaster(fetch, { base: process.env.COLD_BASE || undefined });
+const coldAt = cold.makeForecaster(fetch, {
+  base: process.env.COLD_BASE || undefined,
+  nwsBase: process.env.NWS_BASE || undefined,
+  nwsUA: process.env.NWS_UA || undefined,
+});
 
 // Every truck's coldest hour ahead, for sorting the board coldest-first. Where
 // the truck stands now and, if it has one, where it is sent to fuel — the
@@ -3198,6 +3202,16 @@ async function buildColdBoard() {
   let data;
   try { data = await getFuelData(); } catch { return coldBoard.data || {}; }
   const out = {};
+  // Every place in one go first, so the per-truck lookups below are cache hits
+  // rather than a hundred separate calls.
+  const pts = [];
+  for (const t of data.fleet || []) {
+    if (t.lat != null && t.lon != null) pts.push([t.lat, t.lon]);
+    const a = assignments[t.unit];
+    const stn = a && a.num ? (brandStations[a.brand] || {})[a.num] : null;
+    if (stn) pts.push([stn.lat, stn.lon]);
+  }
+  try { await coldAt.prefetch(pts); } catch (e) { console.error("cold prefetch", e.message); }
   const jobs = (data.fleet || []).map((t) => async () => {
     const a = assignments[t.unit];
     const stn = a && a.num ? (brandStations[a.brand] || {})[a.num] : null;

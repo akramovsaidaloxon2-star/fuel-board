@@ -65,6 +65,38 @@ eq(c.keyOf(41.80, -87.70), c.keyOf(41.82, -87.68), "yaqin joylar bitta prognoz")
   eq(n2, 1, "bir vaqtda so'ralsa bitta chaqiruv");
   eq(all.every((x) => x && x.minF === 30 && x.level === "watch"), true, "hammasi bir xil javob oladi");
 
+  // A whole fleet in one Open-Meteo call; what it refuses goes to weather.gov.
+  const urls = [];
+  const fleetFetch = async (url) => {
+    urls.push(url);
+    if (url.includes("open-meteo")) {
+      const n = (new URL(url).searchParams.get("latitude") || "").split(",").length;
+      if (n === 1) return { ok: false, status: 429, json: async () => ({}) };
+      // Answers all but the last place.
+      return { ok: true, json: async () => Array.from({ length: n - 1 }, () => ({ hourly: { time: ["2026-12-08T20:00"], temperature_2m: [5] } })) };
+    }
+    if (url.includes("/points/")) return { ok: true, json: async () => ({ properties: { forecastHourly: "https://api.weather.gov/gridpoints/X/1,1/forecast/hourly" } }) };
+    if (url.includes("/forecast/hourly")) return { ok: true, json: async () => ({ properties: { periods: [
+      { startTime: "2026-12-08T14:00:00-06:00", temperature: 18, temperatureUnit: "F" },
+      { startTime: "2026-12-08T15:00:00-06:00", temperature: 22, temperatureUnit: "F" },
+    ] } }) };
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  const at3 = c.makeForecaster(fleetFetch, { now: () => now, log: () => {} });
+  await at3.prefetch([[46.8, -100.8], [41.8, -87.7], [33.0, -97.0], [46.81, -100.79], [null, 5]]);
+  eq(urls.filter((u) => u.includes("open-meteo")).length, 1, "uch joy bitta Open-Meteo chaqiruvida");
+  eq((await at3(46.8, -100.8)).minF, 5, "Open-Meteo javobi");
+  const fromNws = await at3(33.0, -97.0);
+  eq(fromNws && fromNws.minF, 18, "javob berilmagan joy weather.gov dan");
+  eq(fromNws && fromNws.at, "2026-12-08T20:00:00.000Z", "weather.gov vaqt mintaqasi to'g'ri o'qiladi");
+  const before = urls.length;
+  await at3(41.8, -87.7);
+  eq(urls.length, before, "prefetchdan keyin qayta so'ralmaydi");
+
+  // A single place that Open-Meteo refuses falls back the same way.
+  const at4 = c.makeForecaster(fleetFetch, { now: () => now, log: () => {} });
+  eq((await at4(35.0, -90.0)).minF, 18, "bitta joy ham weather.gov ga o'tadi");
+
   if (fails) { console.error(`\n${fails} ta test o'tmadi`); process.exit(1); }
   console.log("\ncold.js: hammasi o'tdi");
 })();
