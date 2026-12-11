@@ -11,14 +11,15 @@ for (const f of ["fuel_events.json"]) { try { fs.unlinkSync(path.join(dir, f)); 
 fs.writeFileSync(path.join(dir, "fuel_series.json"), "{}");
 
 const src = fs.readFileSync(path.join(dir, "server.js"), "utf8")
-  .replace(/const server = http\.createServer[\s\S]*$/, "module.exports = { recordFuelPoint };");
+  .replace(/const server = http\.createServer[\s\S]*$/, "module.exports = { recordFuelPoint, assignments, brandStations };");
 const mod = new Module(path.join(dir, "server.js"));
 mod.filename = path.join(dir, "server.js");
 mod.paths = Module._nodeModulePaths(dir);
 mod._compile(src, mod.filename);
-const { recordFuelPoint } = mod.exports;
+const { recordFuelPoint, assignments, brandStations } = mod.exports;
 
-const T = Date.parse("2026-08-20T10:00:00Z");
+// Yaqin sana: 90 kundan eski nuqtalar saqlanmaydi, qotirilgan sana testni buzardi
+const T = Date.now() - 2 * 864e5;
 const at = (min) => new Date(T + min * 60000).toISOString();
 const gary = { lat: 41.6022, lon: -87.1459 };
 const ohio = { lat: 39.9321, lon: -83.6025 };
@@ -39,6 +40,21 @@ recordFuelPoint("1399", 92, at(180), gary);    // yana yurish
 recordFuelPoint("1399", 40, at(900), ohio);    // ertasi kuni
 recordFuelPoint("1399", 88, at(960), ohio);    // boshqa joyda quyish
 
+// "olindi" faqat truck o'z stopida quyganda chiqadi
+const stn = brandStations.pilot["705"];
+const atStop = { lat: stn.lat, lon: stn.lon };
+const enRoute = { lat: stn.lat, lon: stn.lon + 2.5 };   // ~140 mi oldin
+const plan = (u, extra) => { assignments[u] = { brand: "pilot", num: "705", zip: "79101", byAt: at(-60), ...extra }; };
+const fillAt = (u, loc) => { recordFuelPoint(u, 13, at(0), loc); recordFuelPoint(u, 24.4, at(10), loc); };
+plan("F1"); fillAt("F1", enRoute);                        // yo'lda ko'tarildi
+plan("F2"); fillAt("F2", atStop);                         // stopda quydi
+plan("F3"); fillAt("F3", null);                           // joyi noma'lum
+plan("F4", { arrivedAt: at(5) }); fillAt("F4", enRoute);  // keldi, datchik kechikdi
+plan("F5", { byAt: at(60) }); fillAt("F5", atStop);       // rejadan oldingi quyish
+const marked = ["F1", "F2", "F3", "F4", "F5"].map((u) => !!assignments[u].fueledAt && !assignments[u].zip);
+const stopOk = JSON.stringify(marked) === JSON.stringify([false, true, false, true, false]);
+console.log("  olindi belgisi:", marked.join(" "), stopOk ? "✓" : "✗");
+
 setTimeout(() => {
   const all = JSON.parse(fs.readFileSync(path.join(dir, "fuel_events.json"), "utf8"));
   const slosh = all["5478"] || [];
@@ -48,10 +64,11 @@ setTimeout(() => {
   for (const e of ev) {
     console.log(`  ${e.at.slice(5, 16)} → ${e.endAt.slice(11, 16)}  ${e.from}% → ${e.to}%  (+${e.pct}%)  ${e.lat}, ${e.lon}`);
   }
-  const ok = slosh.length === 0 && ev.length === 2 && ev[0].to === 95 && ev[1].to === 88
+  const ok = stopOk && slosh.length === 0 && ev.length === 2 && ev[0].to === 95 && ev[1].to === 88
     && ev[0].from === 61 && ev[1].from === 40;
   console.log(ok ? "  ✓ to'g'ri" : "  ✗ noto'g'ri");
   fs.writeFileSync(path.join(dir, "fuel_series.json"), "{}");
   try { fs.unlinkSync(path.join(dir, "fuel_events.json")); } catch {}
+  try { fs.unlinkSync(path.join(dir, "assignments.json")); } catch {}
   process.exit(ok ? 0 : 1);
 }, 3600);

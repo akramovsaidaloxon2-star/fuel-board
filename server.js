@@ -420,10 +420,24 @@ function pruneFuelEvents() {
 // delivery, and once the tank has gone up the plan has been carried out. The
 // stop stays where it is — only the destination goes, so the next stop is
 // planned against the next load rather than this one.
-function clearZipAfterFill(unit, t) {
+//
+// Only a fill at the stop itself counts. A rise seen anywhere else — fuel
+// bought on the way, or a gauge swinging past the threshold — says nothing
+// about a stop the truck has not reached yet.
+const FILL_AT_STOP_MI = 10;   // a gauge often reports only once rolling again
+function filledAtStop(a, t, loc) {
+  const stn = (brandStations[a.brand] || {})[a.num];
+  if (stn && loc && loc.lat != null && loc.lon != null
+    && haversineMiles(+loc.lat, +loc.lon, stn.lat, stn.lon) <= FILL_AT_STOP_MI) return true;
+  // A slower gauge still: the arrival was seen, and the rise came after it.
+  const arrived = Date.parse(a.arrivedAt);
+  return Number.isFinite(arrived) && t >= arrived - 10 * 60000;
+}
+function clearZipAfterFill(unit, t, loc) {
   const a = assignments[unit];
   if (!a || !a.zip) return;
   if (a.byAt && t < Date.parse(a.byAt)) return;   // a fill from before the plan is not this plan's fill
+  if (!filledAtStop(a, t, loc)) return;
   delete a.zip;
   a.fueledAt = new Date(t).toISOString();
   saveAssignments();
@@ -431,7 +445,7 @@ function clearZipAfterFill(unit, t) {
 }
 
 function recordFill(unit, t, from, to, loc) {
-  clearZipAfterFill(unit, t);
+  clearZipAfterFill(unit, t, loc);
   const arr = (fuelEvents[unit] = fuelEvents[unit] || []);
   const last = arr[arr.length - 1];
   const lat = loc && loc.lat != null ? +loc.lat : null;
