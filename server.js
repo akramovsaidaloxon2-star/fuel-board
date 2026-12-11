@@ -214,10 +214,21 @@ const ghHeaders = () => ({ Authorization: `Bearer ${GH_TOKEN}`, "User-Agent": "f
 // empty object pushed on top of a file that merely could not be fetched is
 // how three weeks of history disappears in one deploy.
 const ghUnread = new Set();
+//
+// Tried a few times: a file that fails to read is never written again by this
+// process, so one network blip at boot would cost a whole day of saves.
 async function ghLoad(file) {
+  for (let i = 0; i < 3; i++) {
+    const out = await ghLoadOnce(file);
+    if (!ghUnread.has(file)) return out;
+    if (i < 2) await new Promise((r) => setTimeout(r, 1000 * (i + 1)));
+  }
+  return null;
+}
+async function ghLoadOnce(file) {
   if (!GH_ON) return null;
   try {
-    const r = await fetch(`${GH_API}/repos/${GH_REPO}/contents/${file}`, { headers: ghHeaders() });
+    const r = await fetch(`${GH_API}/repos/${GH_REPO}/contents/${file}`, { headers: ghHeaders(), signal: AbortSignal.timeout(20000) });
     if (r.status === 404) { ghUnread.delete(file); return undefined; } // not there yet — an empty start is correct
     if (!r.ok) { console.error("ghLoad", file, r.status); ghUnread.add(file); return null; }
     const j = await r.json();
@@ -230,6 +241,7 @@ async function ghLoad(file) {
     if (!text) {
       const raw = await fetch(`${GH_API}/repos/${GH_REPO}/contents/${file}`, {
         headers: { ...ghHeaders(), Accept: "application/vnd.github.raw" },
+        signal: AbortSignal.timeout(20000),
       });
       if (!raw.ok) { console.error("ghLoad raw", file, raw.status); ghUnread.add(file); return null; }
       text = await raw.text();
@@ -248,23 +260,44 @@ const GH_MIN = { "fuel_series.json": 300000, "odo_daily.json": 300000 };
 // cached sha is stale/missing (409 conflict or 422), re-fetch the latest sha
 // and retry once — otherwise a single conflict would freeze that file forever
 // (so later edits/removals never persist and reappear after a restart).
-async function ghPut(file, obj) {
+//
+// Every save is a commit on one branch, so two at once collide with a 409 even
+// when the files differ. They go one at a time, and a save that still fails is
+// kept and tried again: dropping it is how a fuel stop vanished on a restart.
+const GH_TRIES = 4;
+let ghChain = Promise.resolve();
+function ghPut(file, obj) {
+  const run = ghChain.then(() => ghPutNow(file, obj));
+  ghChain = run.catch(() => {});
+  return run;
+}
+function ghRetryLater(file, obj) {
+  if (ghPending[file] || ghTimers[file]) return;   // something newer is already waiting
+  ghPending[file] = obj;
+  ghTimers[file] = setTimeout(() => {
+    ghTimers[file] = null;
+    const data = ghPending[file]; delete ghPending[file];
+    if (data) ghPut(file, data).catch((e) => { console.error("ghSave err", file, e.message); ghRetryLater(file, data); });
+  }, 30000);
+}
+async function ghPutNow(file, obj) {
   const content = Buffer.from(JSON.stringify(obj)).toString("base64");
   const doPut = async () => {
     const body = { message: `update ${file}`, content };
     if (ghSha[file]) body.sha = ghSha[file];
-    return fetch(`${GH_API}/repos/${GH_REPO}/contents/${file}`, { method: "PUT", headers: { ...ghHeaders(), "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    return fetch(`${GH_API}/repos/${GH_REPO}/contents/${file}`, { method: "PUT", headers: { ...ghHeaders(), "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(20000) });
   };
   let r = await doPut();
-  if (r.status === 409 || r.status === 422) {
+  for (let i = 1; i < GH_TRIES && (r.status === 409 || r.status === 422); i++) {
+    await new Promise((res) => setTimeout(res, 400 * i));
     try {
-      const g = await fetch(`${GH_API}/repos/${GH_REPO}/contents/${file}`, { headers: ghHeaders() });
+      const g = await fetch(`${GH_API}/repos/${GH_REPO}/contents/${file}`, { headers: ghHeaders(), signal: AbortSignal.timeout(20000) });
       if (g.ok) ghSha[file] = (await g.json()).sha;
       else if (g.status === 404) delete ghSha[file]; // file gone — create fresh
     } catch {}
     r = await doPut();
   }
-  if (!r.ok) { console.error("ghSave", file, r.status, (await r.text()).slice(0, 140)); return; }
+  if (!r.ok) { console.error("ghSave", file, r.status, (await r.text()).slice(0, 140)); throw new Error("HTTP " + r.status); }
   ghSha[file] = (await r.json()).content.sha;
 }
 function ghSave(file, obj) {
@@ -283,7 +316,7 @@ function ghSave(file, obj) {
     ghTimers[file] = null;
     ghLastSave[file] = Date.now();
     const data = ghPending[file]; delete ghPending[file];
-    ghPut(file, data).catch((e) => console.error("ghSave err", file, e.message));
+    ghPut(file, data).catch((e) => { console.error("ghSave err", file, e.message); ghRetryLater(file, data); });
   }, wait);
 }
 // Flush any GH writes still waiting out their throttle window before the
@@ -440,8 +473,33 @@ function clearZipAfterFill(unit, t, loc) {
   if (!filledAtStop(a, t, loc)) return;
   delete a.zip;
   a.fueledAt = new Date(t).toISOString();
+  a.fueledOk = true;             // checked against the stop; see repairFueledFlags
   saveAssignments();
   fsBoardCache = { data: null, at: 0 };
+}
+
+// Marks set before a fill had to be at the stop. The fill itself was recorded
+// with its place, so a wrong one can be told: the stop stays, the mark goes,
+// and the ZIP comes back from the plan. Unknown place: left alone.
+function repairFueledFlags() {
+  let fixed = 0;
+  for (const unit of Object.keys(assignments)) {
+    const a = assignments[unit];
+    if (!a || !a.fueledAt || a.fueledOk) continue;
+    const stn = (brandStations[a.brand] || {})[a.num];
+    const t = Date.parse(a.fueledAt);
+    const ev = (fuelEvents[unit] || []).find((e) => e.lat != null && e.lon != null
+      && t >= Date.parse(e.at) - 60000 && t <= Date.parse(e.endAt || e.at) + 60000);
+    if (!stn || !ev || haversineMiles(ev.lat, ev.lon, stn.lat, stn.lon) <= FILL_AT_STOP_MI) continue;
+    const p = fuelPlans.find((x) => x.unit === unit && x.brand === a.brand && normNum(x.num) === a.num
+      && (!a.byAt || Date.parse(x.at) >= Date.parse(a.byAt)));
+    delete a.fueledAt;
+    if (!a.zip && p && p.zip) a.zip = p.zip;
+    fixed++;
+    console.log(`  Olindi tuzatildi:    unit ${unit} #${a.num}${a.zip ? "" : " (ZIP topilmadi)"}`);
+  }
+  if (fixed) { saveAssignments(); fsBoardCache = { data: null, at: 0 }; }
+  return fixed;
 }
 
 function recordFill(unit, t, from, to, loc) {
@@ -572,6 +630,7 @@ function migrateAssignments() {
       // these on a restart would quietly turn every trip back into a guess.
       if (v.zip) next.zip = v.zip;
       if (v.fueledAt) next.fueledAt = v.fueledAt;
+      if (v.fueledOk) next.fueledOk = true;
       if (v.ca && v.ca.exit) next.ca = v.ca;
       assignments[u] = next;
     }
@@ -3081,6 +3140,7 @@ async function initDurable() {
     if (dp && typeof dp === "object" && !Array.isArray(dp)) dispatchers = dp;
     const fp = await ghLoad("fuel_plans.json");
     if (Array.isArray(fp)) fuelPlans = fp.slice(0, MAX_PLANS);
+    repairFueledFlags();
     console.log(`  Durable store:       GitHub ${GH_REPO} ✓`);
     if (scalePoints.length) console.log(`  Scale ro'yxati:      ${scalePoints.length} ta (durable repodan)`);
   }
@@ -3842,7 +3902,14 @@ async function runArrivalWatch() {
   if (changed) { saveAssignments(); fsBoardCache = { data: null, at: 0 }; }
 }
 
-server.listen(PORT, () => {
+// The stored data first, the door second. Opening straight away left twenty
+// seconds in which a stop assigned on the board was overwritten by the load
+// behind it; until this listens, Render keeps the old copy serving.
+const durableReady = initDurable().catch((e) => console.error("initDurable", e.message));
+durableReady.then(() => server.listen(PORT, () => {
+  // A deploy's outgoing copy lives a couple of minutes more and can save its
+  // older list over ours. Once it is gone, put the current one back.
+  setTimeout(saveAssignments, 5 * 60000);
   console.log(`\n  Fuel board running:  http://localhost:${PORT}`);
   console.log(`  API endpoint:        http://localhost:${PORT}/api/fuel`);
   console.log(`  Motive key:          ${API_KEY ? "loaded ✓" : "MISSING ✗"}`);
@@ -3859,8 +3926,7 @@ server.listen(PORT, () => {
   console.log(`  Scale ogohlantirish: ${scalePoints.length ? `${scalePoints.length} ta scale · ${SCALE_MI} mi halqa ✓` : "OFF — Scale tabida joy qo'shing"}`);
   console.log(`  Narx ogohlantirishi: ${TG_ON ? (ownerChat() ? `shaxsiy chat ${ownerChat()}` : "shaxsiy chat ulanmagan — yuborilmaydi (Bollar tabidan ulang)") : "OFF"}`);
   console.log(`  Toll directions:     ${SHEET_ON ? `sheet har ${SHEET_POLL_MIN} daq · eslatma har ${REMIND_EVERY_MIN} daq ✓` : "OFF — set TOLL_SHEET_CSV"}\n`);
-  initDurable()
-    .catch((e) => console.error("initDurable", e.message))
+  durableReady
     .then(() => {
       // Poll only after initDurable, or a fresh sheet read could re-add rows
       // already confirmed in the durable repo.
@@ -3878,4 +3944,4 @@ server.listen(PORT, () => {
   setInterval(() => runScaleWatch().catch((e) => console.error("scaleWatch", e.message)), TOLL_WATCH_MS);
   setTimeout(() => runWeatherWatch().catch((e) => console.error("weatherWatch", e.message)), 20000);
   setInterval(() => runWeatherWatch().catch((e) => console.error("weatherWatch", e.message)), WX_POLL_MS);
-});
+}));
